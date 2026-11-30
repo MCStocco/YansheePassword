@@ -424,7 +424,7 @@ def main():
         return 1
 
     inicializar_api(args.ip)
-    if args.testar-camera:
+    if args.testar_camera:
         print("[DIAGNOSTICO] Python {} | {}".format(sys.version.split()[0], YanAPI.basic_url), flush=True)
         print("[DIAGNOSTICO] YanAPI: {}".format(YanAPI.__file__), flush=True)
         print("[DIAGNOSTICO] get_robot_battery_info", flush=True)
