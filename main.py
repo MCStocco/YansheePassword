@@ -27,6 +27,19 @@ PRAZO_VOZ = 4.0
 PRAZO_HTTP = (3, 8)
 LIMITE_QUADRO = 4 * 1024 * 1024
 
+# Posicoes do braco direito (ajuste fino conforme a calibracao mecanica do robo)
+ANGULOS_BRACO_DIREITO_VERTICAL = {
+    "RightShoulderRoll": 0,
+    "RightShoulderFlex": 180,
+    "RightElbowFlex": 90,
+}
+
+ANGULOS_BRACO_DIREITO_HORIZONTAL = {
+    "RightShoulderRoll": 90,
+    "RightShoulderFlex": 90,
+    "RightElbowFlex": 90,
+}
+
 
 def inicializar_api(robot_ip=None):
     import requests
@@ -68,6 +81,24 @@ def sinalizar_led_botao(cor, modo="breath", duracao=1.5):
             YanAPI.set_robot_led(type="button", color=cor, mode="off")
     except Exception as e:
         print("[AVISO LED]:", e)
+
+
+def mover_braco_direito_vertical(runtime_ms=800):
+    """Ergue o braco direito para cima, na posicao vertical."""
+    try:
+        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_VERTICAL, runtime=runtime_ms)
+        _conferir_resposta("set_servos_angles(vertical)", resposta)
+    except Exception as e:
+        print("[AVISO SERVO]:", e)
+
+
+def mover_braco_direito_horizontal(runtime_ms=800):
+    """Posiciona o braco direito estendido na horizontal."""
+    try:
+        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_HORIZONTAL, runtime=runtime_ms)
+        _conferir_resposta("set_servos_angles(horizontal)", resposta)
+    except Exception as e:
+        print("[AVISO SERVO]:", e)
 
 
 def _nome_seguro(texto):
@@ -329,39 +360,25 @@ def autenticar():
 
     ok_rosto, nome, bruto = reconhecer_rosto_yanapi()
     if ok_rosto:
-        sinalizar_led_botao("green", modo="breath", duracao=2.0)
+        mover_braco_direito_vertical(runtime_ms=800)
         falar("Acesso liberado para {}".format(nome), aguardar=True)
+        sinalizar_led_botao("green", modo="breath", duracao=1.5)
         print("[OK] Rosto reconhecido: {}".format(nome))
         return True
 
-    print("[FALLBACK] Rosto nao detectado ou nao reconhecido ({}). Solicitando senha.".format(
+    print("[NEGADO] Rosto nao detectado ou nao reconhecido ({}).".format(
         _formatar_erro_api(bruto)
     ))
-    sinalizar_led_botao("red", modo="blink", duracao=1.0)
-    falar("Rosto nao reconhecido. Informe a senha.", aguardar=True)
-
-    senha = _ler_senha_segura("Digite a senha de 4 digitos: ")
-    if senha is None:
-        sinalizar_led_botao("red", modo="blink", duracao=1.5)
-        return False
-
-    ok_senha, msg_senha = verificar_senha(senha)
-    if ok_senha:
-        sinalizar_led_botao("green", modo="breath", duracao=2.0)
-        falar("Acesso liberado", aguardar=True)
-        print("[OK]", msg_senha)
-        return True
-
-    sinalizar_led_botao("red", modo="blink", duracao=2.0)
+    mover_braco_direito_horizontal(runtime_ms=800)
     falar("Acesso negado", aguardar=True)
-    print("[ERRO]", msg_senha)
+    sinalizar_led_botao("red", modo="blink", duracao=1.5)
     return False
 
 
 def menu(resolucao="640x480"):
     while True:
         print("\n=== YANSHEE - RECONHECIMENTO FACIAL + SENHA ===")
-        print("1 - Autenticar (Rosto -> Senha)")
+        print("1 - Autenticar (Rosto)")
         print("2 - Gravar / cadastrar rosto")
         print("3 - Cadastrar / alterar senha (4 digitos)")
         print("0 - Sair")
@@ -407,7 +424,7 @@ def main():
         return 1
 
     inicializar_api(args.ip)
-    if args.testar_camera:
+    if args.testar-camera:
         print("[DIAGNOSTICO] Python {} | {}".format(sys.version.split()[0], YanAPI.basic_url), flush=True)
         print("[DIAGNOSTICO] YanAPI: {}".format(YanAPI.__file__), flush=True)
         print("[DIAGNOSTICO] get_robot_battery_info", flush=True)
