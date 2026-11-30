@@ -2,6 +2,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime
 from functools import partial
+import getpass
 import hashlib
 import json
 import os
@@ -19,7 +20,6 @@ except ImportError as erro:
 
 ARQUIVO_SENHA = "senha_config.json"
 PASTA_IMAGENS = "rostos_salvos"
-PASTA_FOTOS_ROBO = "/tmp/photo"
 MAX_TENTATIVAS = 3
 BLOQUEIO_SEG = 15
 PRAZO_RECONHECIMENTO = 10.0
@@ -48,8 +48,13 @@ def falar(texto, aguardar=False):
         resposta = YanAPI.start_voice_tts(tts=texto, interrupt=True, timestamp=timestamp)
         _conferir_resposta("start_voice_tts", resposta)
         if aguardar:
-            _aguardar_tarefa("get_voice_tts_state", YanAPI.get_voice_tts_state,
-                            (timestamp,), timestamp, PRAZO_VOZ)
+            _aguardar_tarefa(
+                "get_voice_tts_state",
+                YanAPI.get_voice_tts_state,
+                (timestamp,),
+                timestamp,
+                PRAZO_VOZ,
+            )
     except Exception as e:
         print("[AVISO TTS]:", e)
 
@@ -96,57 +101,9 @@ def _aguardar_tarefa(etapa, obter, argumentos, timestamp, prazo):
         if str(resposta.get("timestamp")) == str(timestamp) and resposta.get("status") == "idle":
             return resposta
         time.sleep(0.25)
-    raise RuntimeError("{}: prazo de {}s excedido ({})".format(
-        etapa, prazo, _formatar_erro_api(resposta)))
-
-
-def _ler_imagem(caminho):
-    with open(caminho, "rb") as arquivo:
-        dados = arquivo.read()
-    if dados.startswith(b"\xff\xd8\xff") and dados.endswith(b"\xff\xd9"):
-        return ".jpg"
-    if dados.startswith(b"\x89PNG\r\n\x1a\n") and dados.endswith(b"IEND\xaeB`\x82"):
-        return ".png"
-    raise ValueError("Resposta sem assinatura de JPEG ou PNG completo: {!r}".format(dados[:120]))
-
-
-def _capturar_foto(pasta_temporaria, resolucao):
-    print("[CAMERA] take_vision_photo ({})".format(resolucao), flush=True)
-    try:
-        resposta = YanAPI.take_vision_photo(resolution=resolucao)
-    except Exception as erro:
-        raise RuntimeError("take_vision_photo: {}".format(erro))
-    if isinstance(resposta, dict) and resposta.get("code") in (5, "5"):
-        raise RuntimeError("take_vision_photo: {}. Confira o espaco em /tmp no robo. "
-                           "Para testar o video ao vivo, use --testar-camera --via-stream.".format(
-                               _formatar_erro_api(resposta)))
-    _conferir_resposta("take_vision_photo", resposta)
-    data = resposta.get("data")
-    nome_arquivo = data.get("name") if isinstance(data, dict) else None
-    if (not isinstance(nome_arquivo, str) or nome_arquivo in ("", ".", "..")
-            or os.path.basename(nome_arquivo) != nome_arquivo or "\x00" in nome_arquivo):
-        raise RuntimeError("take_vision_photo: nome de arquivo invalido ({})".format(
-            _formatar_erro_api(resposta)))
-
-    caminho = os.path.join(pasta_temporaria, nome_arquivo)
-    print("[CAMERA] get_vision_photo ({})".format(nome_arquivo), flush=True)
-    try:
-        # O SDK concatena savePath + name e grava a própria resposta em disco.
-        YanAPI.get_vision_photo(nome_arquivo, pasta_temporaria + os.sep)
-        extensao = _ler_imagem(caminho)
-    except Exception as erro_download:
-        # Quando o script roda no próprio robô, a captura também pode estar em /tmp/photo.
-        origem = os.path.join(PASTA_FOTOS_ROBO, nome_arquivo)
-        if YanAPI.ip not in ("127.0.0.1", "localhost") or not os.path.isfile(origem):
-            raise RuntimeError("get_vision_photo: {}".format(erro_download))
-        try:
-            shutil.copyfile(origem, caminho)
-            extensao = _ler_imagem(caminho)
-        except (OSError, ValueError) as erro_local:
-            raise RuntimeError("get_vision_photo: {}; arquivo em /tmp/photo: {}".format(
-                erro_download, erro_local))
-        print("[CAMERA] Arquivo recuperado de {} ({})".format(origem, erro_download))
-    return caminho, extensao
+    raise RuntimeError(
+        "{}: prazo de {}s excedido ({})".format(etapa, prazo, _formatar_erro_api(resposta))
+    )
 
 
 def _ler_quadro_mjpeg(resposta):
@@ -169,13 +126,14 @@ def _ler_quadro_mjpeg(resposta):
             inicio_encontrado = True
         fim = buffer.find(fim_jpeg, 3)
         if 0 < fim and fim + 2 <= LIMITE_QUADRO:
-            return buffer[:fim + 2]
+            return bytes(buffer[: fim + 2])
         if len(buffer) > LIMITE_QUADRO or time.monotonic() >= limite:
             break
     raise RuntimeError("O stream MJPEG nao retornou um quadro JPEG completo dentro do limite.")
 
 
-def _capturar_foto_stream(pasta_temporaria, resolucao):
+def _capturar_quadro_stream(resolucao):
+    """Captura um quadro JPEG diretamente do stream MJPEG sem usar /tmp nem take_vision_photo."""
     print("[CAMERA] open_vision_stream ({})".format(resolucao), flush=True)
     _conferir_resposta("open_vision_stream", YanAPI.open_vision_stream(resolution=resolucao))
     try:
@@ -183,12 +141,7 @@ def _capturar_foto_stream(pasta_temporaria, resolucao):
         print("[CAMERA] Lendo quadro de {}".format(url), flush=True)
         time.sleep(0.5)
         with closing(YanAPI.requests.get(url=url, stream=True)) as resposta:
-            quadro = _ler_quadro_mjpeg(resposta)
-        nome_arquivo = "stream_{:%Y%m%d_%H%M%S_%f}.jpg".format(datetime.now())
-        caminho = os.path.join(pasta_temporaria, nome_arquivo)
-        with open(caminho, "wb") as arquivo:
-            arquivo.write(quadro)
-        return caminho, ".jpg"
+            return _ler_quadro_mjpeg(resposta)
     finally:
         try:
             _conferir_resposta("close_vision_stream", YanAPI.close_vision_stream())
@@ -196,37 +149,47 @@ def _capturar_foto_stream(pasta_temporaria, resolucao):
             print("[AVISO CAMERA]:", erro)
 
 
-def _processar_foto(nome, resolucao, cadastrar, via_stream=False):
+def _gravar_bytes_atomico(caminho_destino, dados):
+    pasta = os.path.dirname(os.path.abspath(caminho_destino)) or "."
+    os.makedirs(pasta, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=pasta, delete=False) as tmp:
+        tmp.write(dados)
+        tmp_nome = tmp.name
+    os.replace(tmp_nome, caminho_destino)
+
+
+def _processar_foto_stream(nome, resolucao, cadastrar):
+    """Captura um quadro via stream MJPEG, salva localmente e opcionalmente cadastra no robô."""
     os.makedirs(PASTA_IMAGENS, exist_ok=True)
-    capturar = _capturar_foto_stream if via_stream else _capturar_foto
-    with tempfile.TemporaryDirectory(dir=PASTA_IMAGENS) as pasta_temporaria:
-        amostra, extensao = capturar(pasta_temporaria, resolucao)
-        nome_local = "{}_{:%Y%m%d_%H%M%S_%f}{}".format(_nome_seguro(nome), datetime.now(), extensao)
-        caminho_local = os.path.abspath(os.path.join(PASTA_IMAGENS, nome_local))
-        foto_para_salvar = amostra
-        if cadastrar:
-            with tempfile.NamedTemporaryFile(dir=pasta_temporaria, delete=False) as copia:
-                with open(amostra, "rb") as arquivo:
-                    shutil.copyfileobj(arquivo, copia)
-            foto_para_salvar = copia.name
-        os.replace(foto_para_salvar, caminho_local)
-        print("[CAMERA] Imagem salva em: {}".format(caminho_local), flush=True)
-        if cadastrar:
-            print("[CADASTRO] upload_vision_photo_sample", flush=True)
-            _conferir_resposta("upload_vision_photo_sample", YanAPI.upload_vision_photo_sample(amostra))
-            print("[CADASTRO] set_vision_tag ({})".format(nome), flush=True)
-            # A etiqueta precisa usar o mesmo nome de arquivo enviado no upload.
-            _conferir_resposta("set_vision_tag", YanAPI.set_vision_tag([os.path.basename(amostra)], nome))
+    quadro_jpeg = _capturar_quadro_stream(resolucao)
+    nome_local = "{}_{:%Y%m%d_%H%M%S_%f}.jpg".format(_nome_seguro(nome), datetime.now())
+    caminho_local = os.path.abspath(os.path.join(PASTA_IMAGENS, nome_local))
+
+    _gravar_bytes_atomico(caminho_local, quadro_jpeg)
+    print("[CAMERA] Imagem salva em: {}".format(caminho_local), flush=True)
+
+    if cadastrar:
+        print("[CADASTRO] upload_vision_photo_sample", flush=True)
+        _conferir_resposta(
+            "upload_vision_photo_sample",
+            YanAPI.upload_vision_photo_sample(caminho_local),
+        )
+        print("[CADASTRO] set_vision_tag ({})".format(nome), flush=True)
+        _conferir_resposta(
+            "set_vision_tag",
+            YanAPI.set_vision_tag([os.path.basename(caminho_local)], nome),
+        )
+
     return caminho_local
 
 
-def cadastrar_rosto_yanapi(nome, resolucao="640x480", via_stream=False):
-    """Captura uma imagem local e registra a amostra no serviço facial do robô."""
+def cadastrar_rosto_yanapi(nome, resolucao="640x480"):
+    """Captura uma imagem via stream MJPEG e registra a amostra no serviço facial do robô."""
     print("Olhe para a camera para cadastrar o rosto.", flush=True)
     falar("Olhe para a camera para cadastrar o rosto")
     time.sleep(1.5)
     try:
-        caminho_local = _processar_foto(nome, resolucao, cadastrar=True, via_stream=via_stream)
+        caminho_local = _processar_foto_stream(nome, resolucao, cadastrar=True)
     except Exception as erro:
         sinalizar_led_botao("red", modo="blink", duracao=1.5)
         return False, "Falha no cadastro de rosto: {}".format(erro)
@@ -265,8 +228,13 @@ def reconhecer_rosto_yanapi():
         inicio = YanAPI.start_face_recognition(tipo, timestamp)
         _conferir_resposta("start_face_recognition", inicio)
         iniciada = True
-        res = _aguardar_tarefa("get_visual_task_result", YanAPI.get_visual_task_result,
-                               ("face", tipo), timestamp, PRAZO_RECONHECIMENTO)
+        res = _aguardar_tarefa(
+            "get_visual_task_result",
+            YanAPI.get_visual_task_result,
+            ("face", tipo),
+            timestamp,
+            PRAZO_RECONHECIMENTO,
+        )
     except Exception as erro:
         return False, None, {"msg": str(erro)}
     finally:
@@ -285,6 +253,16 @@ def reconhecer_rosto_yanapi():
 
 # --- Segurança da senha de 4 dígitos ---
 
+
+def _gravar_json_atomico(caminho, payload):
+    pasta = os.path.dirname(os.path.abspath(caminho)) or "."
+    os.makedirs(pasta, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=pasta, encoding="utf-8", delete=False) as tmp:
+        json.dump(payload, tmp, indent=2)
+        tmp_nome = tmp.name
+    os.replace(tmp_nome, caminho)
+
+
 def _hash_senha(senha, salt_hex):
     salt = bytes.fromhex(salt_hex)
     return hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), salt, 100000).hex()
@@ -301,12 +279,14 @@ def salvar_senha(senha_4):
         "falhas": 0,
         "bloqueado_ate": 0.0,
     }
-    with open(ARQUIVO_SENHA, "w", encoding="utf-8") as f:
-        json.dump(dados, f, indent=2)
+    _gravar_json_atomico(ARQUIVO_SENHA, dados)
     return True, "Senha de 4 digitos salva com sucesso."
 
 
 def verificar_senha(senha_lida):
+    if not isinstance(senha_lida, str):
+        return False, "Formato de senha invalido."
+
     if not os.path.exists(ARQUIVO_SENHA):
         return False, "Nenhuma senha cadastrada."
 
@@ -322,8 +302,7 @@ def verificar_senha(senha_lida):
     if _hash_senha(senha_lida, dados["salt"]) == dados["hash"]:
         dados["falhas"] = 0
         dados["bloqueado_ate"] = 0.0
-        with open(ARQUIVO_SENHA, "w", encoding="utf-8") as f:
-            json.dump(dados, f, indent=2)
+        _gravar_json_atomico(ARQUIVO_SENHA, dados)
         return True, "Senha correta. Acesso liberado."
 
     falhas = int(dados.get("falhas", 0)) + 1
@@ -335,9 +314,16 @@ def verificar_senha(senha_lida):
         dados["falhas"] = falhas
         msg = "Senha incorreta. Tentativas restantes: {}.".format(MAX_TENTATIVAS - falhas)
 
-    with open(ARQUIVO_SENHA, "w", encoding="utf-8") as f:
-        json.dump(dados, f, indent=2)
+    _gravar_json_atomico(ARQUIVO_SENHA, dados)
     return False, msg
+
+
+def _ler_senha_terminal(prompt):
+    try:
+        return getpass.getpass(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n[AVISO] Leitura de senha cancelada.")
+        return None
 
 
 def autenticar():
@@ -351,13 +337,20 @@ def autenticar():
         print("[OK] Rosto reconhecido: {}".format(nome))
         return True
 
-    print("[FALLBACK] Rosto nao detectado ou nao reconhecido ({}). Solicitando senha.".format(
-        _formatar_erro_api(bruto)
-    ))
+    print(
+        "[FALLBACK] Rosto nao detectado ou nao reconhecido ({}). Solicitando senha.".format(
+            _formatar_erro_api(bruto)
+        )
+    )
     sinalizar_led_botao("red", modo="blink", duracao=1.0)
     falar("Rosto nao reconhecido. Informe a senha.", aguardar=True)
 
-    senha = input("Digite a senha de 4 digitos: ").strip()
+    senha = _ler_senha_terminal("Digite a senha de 4 digitos: ")
+    if senha is None:
+        sinalizar_led_botao("red", modo="blink", duracao=2.0)
+        falar("Acesso negado", aguardar=True)
+        return False
+
     ok_senha, msg_senha = verificar_senha(senha)
     if ok_senha:
         sinalizar_led_botao("green", modo="breath", duracao=2.0)
@@ -371,64 +364,8 @@ def autenticar():
     return False
 
 
-def menu(resolucao="640x480", via_stream=False):
+def menu(resolucao="640x480"):
     while True:
         print("\n=== YANSHEE - RECONHECIMENTO FACIAL + SENHA ===")
         print("1 - Autenticar (Rosto -> Senha)")
-        print("2 - Gravar / cadastrar rosto")
-        print("3 - Cadastrar / alterar senha (4 digitos)")
-        print("0 - Sair")
-        opc = input("Escolha: ").strip()
-
-        if opc == "1":
-            autenticar()
-        elif opc == "2":
-            nome = input("Nome para gravar o rosto: ").strip()
-            if nome:
-                ok, msg = cadastrar_rosto_yanapi(nome, resolucao, via_stream)
-                print(msg)
-            else:
-                print("Nome invalido.")
-        elif opc == "3":
-            s = input("Nova senha (4 digitos): ").strip()
-            ok, msg = salvar_senha(s)
-            print(msg)
-        elif opc == "0":
-            break
-        else:
-            print("Opcao invalida.")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Reconhecimento facial e senha no Yanshee")
-    parser.add_argument("--ip", default="127.0.0.1", help="IP do robo (padrao: 127.0.0.1)")
-    parser.add_argument("--resolucao", default="640x480", help="Resolucao da foto (padrao: 640x480)")
-    parser.add_argument("--testar-camera", action="store_true", help="Tira e salva uma foto de teste")
-    parser.add_argument("--via-stream", action="store_true", help="Captura um quadro do video MJPEG do robo")
-    args = parser.parse_args()
-
-    if YanAPI is None:
-        print("[ERRO] Falha ao importar YanAPI: {}".format(ERRO_IMPORTACAO), file=sys.stderr)
-        return 1
-
-    inicializar_api(args.ip)
-    if args.testar_camera:
-        print("[DIAGNOSTICO] Python {} | {}".format(sys.version.split()[0], YanAPI.basic_url), flush=True)
-        print("[DIAGNOSTICO] YanAPI: {}".format(YanAPI.__file__), flush=True)
-        print("[DIAGNOSTICO] get_robot_battery_info", flush=True)
-        try:
-            _conferir_resposta("get_robot_battery_info", YanAPI.get_robot_battery_info())
-        except Exception as erro:
-            print("[AVISO] Falha na consulta da bateria: {}".format(erro), flush=True)
-        try:
-            _processar_foto("teste_camera", args.resolucao, cadastrar=False, via_stream=args.via_stream)
-        except Exception as erro:
-            print("[ERRO CAMERA] {}".format(erro), file=sys.stderr)
-            return 1
-    else:
-        menu(args.resolucao, args.via_stream)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        print("2 - Gr
