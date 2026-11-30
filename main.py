@@ -1,5 +1,7 @@
 import argparse
 from functools import partial
+import json
+import os
 import sys
 import time
 from types import SimpleNamespace
@@ -11,24 +13,12 @@ except ImportError as erro:
     ERRO_IMPORTACAO = str(erro)
 
 PRAZO_HTTP = (3, 8)
+ARQUIVO_POSICOES = "posicoes_braco.json"
 SERVOS_BRACO_DIREITO = [
     "RightShoulderRoll",
     "RightShoulderFlex",
     "RightElbowFlex",
 ]
-
-# Ajuste estes valores conforme o comportamento fisico do seu robo
-ANGULOS_CIMA = {
-    "RightShoulderRoll": 0,
-    "RightShoulderFlex": 180,
-    "RightElbowFlex": 90,
-}
-
-ANGULOS_FRENTE = {
-    "RightShoulderRoll": 90,
-    "RightShoulderFlex": 45,
-    "RightElbowFlex": 90,
-}
 
 
 def inicializar_api(robot_ip=None):
@@ -43,63 +33,148 @@ def inicializar_api(robot_ip=None):
     )
 
 
-def ler_angulos():
+def _limitar_angulo(valor):
+    return max(0, min(180, int(valor)))
+
+
+def ler_angulos_atuais():
+    """Le os angulos atuais dos servos do braco direito e retorna um dict."""
     resposta = YanAPI.get_servos_angles(SERVOS_BRACO_DIREITO)
-    print("[LEITURA] get_servos_angles -> {}".format(resposta), flush=True)
-    return resposta
+    print("[LEITURA BRUTA] {}".format(resposta), flush=True)
+    dados = resposta.get("data") if isinstance(resposta, dict) else None
+    if not isinstance(dados, dict):
+        raise RuntimeError("Nao foi possivel obter os angulos em 'data': {}".format(resposta))
+
+    atual = {}
+    for servo in SERVOS_BRACO_DIREITO:
+        if servo in dados:
+            atual[servo] = dados[servo]
+
+    print("[ANGULOS ATUAIS] {}".format(json.dumps(atual)), flush=True)
+    return atual
 
 
-def mover_braco(angulos, rotulo, runtime_ms=800):
-    print("[MOVER -> {}] {} (runtime={}ms)".format(rotulo, angulos, runtime_ms), flush=True)
-    resposta = YanAPI.set_servos_angles(angulos, runtime=runtime_ms)
-    print("[RESPOSTA] set_servos_angles -> {}".format(resposta), flush=True)
-    time.sleep(max(runtime_ms / 1000.0 + 0.2, 0.4))
-    ler_angulos()
+def aplicar_angulos(angulos, runtime_ms=500):
+    """Envia os angulos para o braco direito e aguarda o tempo de execucao."""
+    limpos = {k: _limitar_angulo(v) for k, v in angulos.items() if k in SERVOS_BRACO_DIREITO}
+    print("[MOVENDO] {} (runtime={}ms)".format(limpos, runtime_ms), flush=True)
+    resposta = YanAPI.set_servos_angles(limpos, runtime=runtime_ms)
+    print("[RESPOSTA] {}".format(resposta), flush=True)
+    time.sleep(max(runtime_ms / 1000.0 + 0.15, 0.3))
+    return ler_angulos_atuais()
 
 
-def _ler_inteiro(prompt, minimo=0, maximo=180):
-    valor_str = input(prompt).strip()
-    valor = int(valor_str)
-    if valor < minimo or valor > maximo:
-        raise ValueError("O angulo deve estar entre {} e {}.".format(minimo, maximo))
-    return valor
+def carregar_posicoes():
+    if not os.path.exists(ARQUIVO_POSICOES):
+        return {}
+    with open(ARQUIVO_POSICOES, "r", encoding="utf-8") as f:
+        dados = json.load(f)
+    return dados if isinstance(dados, dict) else {}
 
 
-def definir_angulos_manuais():
-    roll = _ler_inteiro("RightShoulderRoll (0-180): ")
-    flex = _ler_inteiro("RightShoulderFlex (0-180): ")
-    elbow = _ler_inteiro("RightElbowFlex (0-180): ")
-    return {
-        "RightShoulderRoll": roll,
-        "RightShoulderFlex": flex,
-        "RightElbowFlex": elbow,
-    }
+def salvar_posicoes(posicoes):
+    with open(ARQUIVO_POSICOES, "w", encoding="utf-8") as f:
+        json.dump(posicoes, f, indent=2, sort_keys=True)
 
 
-def menu_teste_braco():
+def _ler_int(prompt):
+    return int(input(prompt).strip())
+
+
+def menu_controle_braco(runtime_ms=500):
+    posicoes = carregar_posicoes()
+    try:
+        estado = ler_angulos_atuais()
+    except Exception as erro:
+        print("[AVISO] Falha ao ler angulos iniciais ({}), usando padrao 90.".format(erro), flush=True)
+        estado = {s: 90 for s in SERVOS_BRACO_DIREITO}
+
     while True:
-        print("\n=== TESTE DO BRACO DIREITO (YANSHEE) ===")
-        print("1 - Mover para CIMA (confirmado)")
-        print("2 - Mover para FRENTE (negado)")
-        print("3 - Ler angulos atuais")
-        print("4 - Definir angulos manualmente e mover")
+        print("\n=== CONTROLE E CAPTURA DE POSICAO - BRACO DIREITO ===")
+        print("Estado atual: {}".format(estado))
+        print("1 - Ajustar RightShoulderRoll")
+        print("2 - Ajustar RightShoulderFlex")
+        print("3 - Ajustar RightElbowFlex")
+        print("4 - Definir os 3 angulos de uma vez")
+        print("5 - Ler angulos atuais do robo e imprimir dict")
+        print("6 - Salvar posicao atual com um nome (ex: cima, frente)")
+        print("7 - Mover para uma posicao salva")
+        print("8 - Listar posicoes salvas")
         print("0 - Sair")
+
         try:
             opc = input("Escolha: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\nA sair...")
+            print("\nSaindo...")
             break
 
         try:
-            if opc == "1":
-                mover_braco(ANGULOS_CIMA, "CIMA")
-            elif opc == "2":
-                mover_braco(ANGULOS_FRENTE, "FRENTE")
-            elif opc == "3":
-                ler_angulos()
+            if opc in ("1", "2", "3"):
+                mapa_servo = {
+                    "1": "RightShoulderRoll",
+                    "2": "RightShoulderFlex",
+                    "3": "RightElbowFlex",
+                }
+                servo = mapa_servo[opc]
+                atual_val = estado.get(servo, 90)
+                print("Valor atual de {}: {}".format(servo, atual_val))
+                entrada = input("Novo angulo (0-180) ou passo relativo (ex: +10, -15): ").strip()
+                if entrada.startswith("+") or entrada.startswith("-"):
+                    novo_val = _limitar_angulo(atual_val + int(entrada))
+                else:
+                    novo_val = _limitar_angulo(int(entrada))
+                estado = aplicar_angulos({servo: novo_val}, runtime_ms=runtime_ms)
+
             elif opc == "4":
-                angulos = definir_angulos_manuais()
-                mover_braco(angulos, "MANUAL")
+                roll = _ler_int("RightShoulderRoll (0-180): ")
+                flex = _ler_int("RightShoulderFlex (0-180): ")
+                elbow = _ler_int("RightElbowFlex (0-180): ")
+                estado = aplicar_angulos(
+                    {
+                        "RightShoulderRoll": roll,
+                        "RightShoulderFlex": flex,
+                        "RightElbowFlex": elbow,
+                    },
+                    runtime_ms=runtime_ms,
+                )
+
+            elif opc == "5":
+                estado = ler_angulos_atuais()
+
+            elif opc == "6":
+                estado = ler_angulos_atuais()
+                nome = input("Nome da posicao (ex: cima ou frente): ").strip()
+                if not nome:
+                    print("Nome invalido.")
+                    continue
+                posicoes[nome] = dict(estado)
+                salvar_posicoes(posicoes)
+                print("[SALVO] '{}' -> {}".format(nome, json.dumps(posicoes[nome])), flush=True)
+
+            elif opc == "7":
+                if not posicoes:
+                    print("Nenhuma posicao salva ainda.")
+                    continue
+                nomes = sorted(posicoes.keys())
+                for idx, n in enumerate(nomes, 1):
+                    print("  {} - {} -> {}".format(idx, n, posicoes[n]))
+                escolha = input("Numero ou nome da posicao: ").strip()
+                if escolha.isdigit() and 1 <= int(escolha) <= len(nomes):
+                    chave = nomes[int(escolha) - 1]
+                else:
+                    chave = escolha
+                if chave in posicoes:
+                    estado = aplicar_angulos(posicoes[chave], runtime_ms=runtime_ms)
+                else:
+                    print("Posicao nao encontrada.")
+
+            elif opc == "8":
+                if not posicoes:
+                    print("Nenhuma posicao salva.")
+                else:
+                    for chave in sorted(posicoes.keys()):
+                        print("  {} = {}".format(chave, json.dumps(posicoes[chave])))
+
             elif opc == "0":
                 break
             else:
@@ -109,8 +184,9 @@ def menu_teste_braco():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Teste isolado do braco direito no Yanshee")
+    parser = argparse.ArgumentParser(description="Mover e capturar posicoes do braco direito no Yanshee")
     parser.add_argument("--ip", default="127.0.0.1", help="IP do robo (padrao: 127.0.0.1)")
+    parser.add_argument("--runtime", type=int, default=500, help="Tempo de movimento em ms (padrao: 500)")
     args = parser.parse_args()
 
     if YanAPI is None:
@@ -118,8 +194,7 @@ def main():
         return 1
 
     inicializar_api(args.ip)
-    ler_angulos()
-    menu_teste_braco()
+    menu_controle_braco(runtime_ms=max(200, min(4000, args.runtime)))
     return 0
 
 
