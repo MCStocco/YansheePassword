@@ -28,15 +28,15 @@ PRAZO_HTTP = (3, 8)
 LIMITE_QUADRO = 4 * 1024 * 1024
 
 # Posicoes do braco direito (ajuste fino conforme a calibracao mecanica do robo)
-ANGULOS_BRACO_DIREITO_VERTICAL = {
+ANGULOS_BRACO_DIREITO_CIMA = {
     "RightShoulderRoll": 0,
     "RightShoulderFlex": 180,
     "RightElbowFlex": 90,
 }
 
-ANGULOS_BRACO_DIREITO_HORIZONTAL = {
+ANGULOS_BRACO_DIREITO_FRENTE = {
     "RightShoulderRoll": 90,
-    "RightShoulderFlex": 90,
+    "RightShoulderFlex": 45,
     "RightElbowFlex": 90,
 }
 
@@ -83,20 +83,20 @@ def sinalizar_led_botao(cor, modo="breath", duracao=1.5):
         print("[AVISO LED]:", e)
 
 
-def mover_braco_direito_vertical(runtime_ms=800):
-    """Ergue o braco direito para cima, na posicao vertical."""
+def mover_braco_direito_cima(runtime_ms=800):
+    """Ergue o braco direito para cima."""
     try:
-        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_VERTICAL, runtime=runtime_ms)
-        _conferir_resposta("set_servos_angles(vertical)", resposta)
+        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_CIMA, runtime=runtime_ms)
+        _conferir_resposta("set_servos_angles(cima)", resposta)
     except Exception as e:
         print("[AVISO SERVO]:", e)
 
 
-def mover_braco_direito_horizontal(runtime_ms=800):
-    """Posiciona o braco direito estendido na horizontal."""
+def mover_braco_direito_frente(runtime_ms=800):
+    """Estende o braco direito para frente."""
     try:
-        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_HORIZONTAL, runtime=runtime_ms)
-        _conferir_resposta("set_servos_angles(horizontal)", resposta)
+        resposta = YanAPI.set_servos_angles(ANGULOS_BRACO_DIREITO_FRENTE, runtime=runtime_ms)
+        _conferir_resposta("set_servos_angles(frente)", resposta)
     except Exception as e:
         print("[AVISO SERVO]:", e)
 
@@ -360,7 +360,7 @@ def autenticar():
 
     ok_rosto, nome, bruto = reconhecer_rosto_yanapi()
     if ok_rosto:
-        mover_braco_direito_vertical(runtime_ms=800)
+        mover_braco_direito_cima(runtime_ms=800)
         falar("Acesso liberado para {}".format(nome), aguardar=True)
         sinalizar_led_botao("green", modo="breath", duracao=1.5)
         print("[OK] Rosto reconhecido: {}".format(nome))
@@ -369,7 +369,7 @@ def autenticar():
     print("[NEGADO] Rosto nao detectado ou nao reconhecido ({}).".format(
         _formatar_erro_api(bruto)
     ))
-    mover_braco_direito_horizontal(runtime_ms=800)
+    mover_braco_direito_frente(runtime_ms=800)
     falar("Acesso negado", aguardar=True)
     sinalizar_led_botao("red", modo="blink", duracao=1.5)
     return False
