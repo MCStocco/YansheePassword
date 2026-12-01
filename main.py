@@ -1,3 +1,9 @@
+"""Controle de acesso do Yanshee com suporte opcional a Expansion Board Rev. 1.0.
+
+No proprio robo: python3 yanshee_acesso.py --placa [--oled ssd1306|sh1106]
+Para conferir a placa sem mover o robo: python3 yanshee_acesso.py --testar-placa
+"""
+
 import argparse
 from contextlib import closing
 from datetime import datetime
@@ -6,11 +12,14 @@ import getpass
 import hashlib
 import json
 import os
+import select
 import shutil
 import sys
 import tempfile
+import textwrap
 import time
 from types import SimpleNamespace
+import unicodedata
 
 try:
     import YanAPI
@@ -26,6 +35,53 @@ PRAZO_RECONHECIMENTO = 10.0
 PRAZO_VOZ = 4.0
 PRAZO_HTTP = (3, 8)
 LIMITE_QUADRO = 4 * 1024 * 1024
+
+# Yanshee Expansion Board Rev. 1.0, numeracao BCM.
+PINOS_RGB = (6, 13, 16)
+PINOS_BOTOES = (5, 4)  # KEY1, KEY2
+CORES_RGB = {
+    "vermelho": (1, 0, 0),
+    "verde": (0, 1, 0),
+    "azul": (0, 0, 1),
+    "amarelo": (1, 1, 0),
+    "ciano": (0, 1, 1),
+}
+OPCOES_BOTOES = (("1", "2"), ("3", "4", "0"))
+DEBOUNCE_SEG = 0.030
+JANELA_CLIQUES_SEG = 0.45
+POLL_BOTOES_SEG = 0.010
+OLED_ENDERECO = 0x3C
+OLED_LARGURA = 128
+OLED_PAGINAS = 8
+
+# Fonte 5 x 7. Cada byte descreve uma coluna, do topo (bit 0) para baixo.
+FONTE_OLED = {
+    " ": "0000000000", "?": "0201590906", ".": "0060600000",
+    "-": "0808080808", "'": "0005030000", "/": "2010080402",
+    ":": "0036360000", "_": "4040404040",
+    "0": "3E5149453E", "1": "00427F4000", "2": "4261514946",
+    "3": "2141454B31", "4": "1814127F10", "5": "2745454539",
+    "6": "3C4A494930", "7": "0171090503", "8": "3649494936",
+    "9": "064949291E", "A": "7E1111117E", "B": "7F49494936",
+    "C": "3E41414122", "D": "7F4141221C", "E": "7F49494941",
+    "F": "7F09090901", "G": "3E4149497A", "H": "7F0808087F",
+    "I": "00417F4100", "J": "2040413F01", "K": "7F08142241",
+    "L": "7F40404040", "M": "7F020C027F", "N": "7F0408107F",
+    "O": "3E4141413E", "P": "7F09090906", "Q": "3E4151215E",
+    "R": "7F09192946", "S": "4649494931", "T": "01017F0101",
+    "U": "3F4040403F", "V": "1F2040201F", "W": "3F4038403F",
+    "X": "6314081463", "Y": "0708700807", "Z": "6151494543",
+}
+FONTE_OLED = {letra: bytes.fromhex(colunas) for letra, colunas in FONTE_OLED.items()}
+ACENTOS_OLED = {
+    "\u0300": (0, 1, 2, 0, 0),  # grave
+    "\u0301": (0, 0, 2, 1, 0),  # agudo
+    "\u0302": (0, 2, 1, 2, 0),  # circunflexo
+    "\u0303": (2, 1, 1, 2, 1),  # til
+    "\u0308": (0, 1, 0, 1, 0),  # trema
+    "\u0327": (0, 0, 512, 512, 0),  # cedilha, abaixo da letra
+}
+SEM_ACENTO_OLED = (0, 0, 0, 0, 0)
 
 SERVOS_BRACOS = [
     "RightShoulderRoll",
@@ -55,6 +111,194 @@ ANGULOS_BRACOS_FRENTE = {
     "LeftShoulderFlex": 79,
     "LeftElbowFlex": 78,
 }
+
+
+class Cliques:
+    """Conta pressionamentos seguidos de soltura, com debounce nas duas bordas."""
+
+    def __init__(self, pressionado, agora):
+        self.lido = self.estavel = pressionado
+        self.mudou_em = agora
+        self.contar_ao_soltar = False
+        self.total = 0
+        self.prazo = None
+
+    def atualizar(self, pressionado, agora):
+        if pressionado != self.lido:
+            self.lido = pressionado
+            self.mudou_em = agora
+
+        total = 0
+        if self.prazo is not None and agora >= self.prazo:
+            # Uma nova pressao iniciada dentro da janela ainda passa pelo debounce.
+            if not self.lido or self.mudou_em >= self.prazo:
+                total, self.total = self.total, 0
+                self.prazo = None
+
+        if self.lido != self.estavel and agora - self.mudou_em >= DEBOUNCE_SEG:
+            self.estavel = self.lido
+            if self.estavel:
+                self.contar_ao_soltar = True
+                self.prazo = None
+            elif self.contar_ao_soltar:
+                self.contar_ao_soltar = False
+                self.total += 1
+                self.prazo = agora + JANELA_CLIQUES_SEG
+        return total
+
+
+def _quadro_oled(textos):
+    """Converte ate seis linhas de texto em paginas de pixels de 8 bits."""
+    largura_texto = OLED_LARGURA // 6
+    linhas = []
+    for texto in textos:
+        texto = unicodedata.normalize("NFC", texto.upper())
+        linhas.extend(textwrap.wrap(texto, largura_texto) or [""])
+    if len(linhas) > 6:
+        linhas = linhas[:6]
+        linhas[-1] = linhas[-1][:largura_texto - 3].rstrip() + "..."
+
+    quadro = bytearray(OLED_LARGURA * OLED_PAGINAS)
+    for numero, linha in enumerate(linhas):
+        x = (OLED_LARGURA - len(linha) * 6) // 2
+        pagina, deslocamento = divmod(numero * 10, 8)
+        for caractere in linha:
+            partes = unicodedata.normalize("NFD", caractere)
+            colunas = FONTE_OLED.get(partes[0], FONTE_OLED["?"])
+            acento = ACENTOS_OLED.get(partes[1:], SEM_ACENTO_OLED)
+            for indice, (letra, marca) in enumerate(zip(colunas, acento)):
+                pixels = ((letra << 2) | marca) << deslocamento
+                quadro[pagina * OLED_LARGURA + x + indice] |= pixels & 0xFF
+                quadro[(pagina + 1) * OLED_LARGURA + x + indice] |= pixels >> 8
+            x += 6
+    return quadro
+
+
+class TelaOLED:
+    def __init__(self, bus, modelo):
+        self.bus = bus
+        self.modelo = modelo
+        self.quadro_anterior = None
+
+    def _comandos(self, valores):
+        for valor in valores:
+            self.bus.write_byte_data(OLED_ENDERECO, 0x00, valor)
+
+    def iniciar(self):
+        # Sequencias do diagnostico da placa para 128 x 64 em modo de pagina.
+        self._comandos((0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40))
+        if self.modelo == "ssd1306":
+            self._comandos((0x8D, 0x14, 0x20, 0x02))
+            pre_carga = 0xF1
+        else:
+            self._comandos((0xAD, 0x8B))
+            pre_carga = 0x22
+        self._comandos((0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, pre_carga,
+                        0xDB, 0x40, 0xA4, 0xA6, 0xAF))
+        time.sleep(0.2)
+
+    def mostrar(self, textos):
+        quadro = _quadro_oled(textos)
+        coluna = 2 if self.modelo == "sh1106" else 0
+        for pagina in range(OLED_PAGINAS):
+            inicio = pagina * OLED_LARGURA
+            fim = inicio + OLED_LARGURA
+            dados = quadro[inicio:fim]
+            if self.quadro_anterior is not None and dados == self.quadro_anterior[inicio:fim]:
+                continue
+            self._comandos((0xB0 + pagina, coluna, 0x10))
+            for posicao in range(0, OLED_LARGURA, 16):
+                self.bus.write_i2c_block_data(
+                    OLED_ENDERECO, 0x40, list(dados[posicao:posicao + 16]))
+        self.quadro_anterior = quadro
+
+    def close(self):
+        try:
+            self._comandos((0xAE,))
+        finally:
+            self.bus.close()
+
+
+class PlacaExpansao:
+    def __init__(self, modelo_oled):
+        self.modelo_oled = modelo_oled
+        self.gpio = None
+        self.pinos_configurados = []
+        self.rgb_disponivel = False
+        self.botoes_disponiveis = False
+        self.oled = None
+
+    def iniciar(self):
+        try:
+            import RPi.GPIO as GPIO
+            self.gpio = GPIO
+            GPIO.setmode(GPIO.BCM)
+            for pino in PINOS_RGB:
+                GPIO.setup(pino, GPIO.OUT, initial=GPIO.LOW)
+                self.pinos_configurados.append(pino)
+            self.rgb_disponivel = True
+            for pino in PINOS_BOTOES:
+                GPIO.setup(pino, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+                self.pinos_configurados.append(pino)
+            self.botoes_disponiveis = True
+        except (ImportError, OSError, RuntimeError, ValueError) as erro:
+            print("[AVISO EXPANSAO GPIO]:", erro, file=sys.stderr)
+
+        try:
+            from smbus2 import SMBus
+            self.oled = TelaOLED(SMBus(1), self.modelo_oled)
+            self.oled.iniciar()
+        except (ImportError, OSError, RuntimeError) as erro:
+            print("[AVISO EXPANSAO OLED]:", erro, file=sys.stderr)
+            self._fechar_oled()
+
+    def mostrar(self, cor, *textos):
+        if self.rgb_disponivel:
+            try:
+                for pino, ativo in zip(PINOS_RGB, CORES_RGB[cor]):
+                    self.gpio.output(pino, self.gpio.HIGH if ativo else self.gpio.LOW)
+            except (OSError, RuntimeError, ValueError) as erro:
+                self.rgb_disponivel = False
+                print("[AVISO EXPANSAO RGB]:", erro, file=sys.stderr)
+        if self.oled is not None:
+            try:
+                self.oled.mostrar(textos)
+            except (OSError, RuntimeError) as erro:
+                print("[AVISO EXPANSAO OLED]:", erro, file=sys.stderr)
+                self._fechar_oled()
+
+    def ler_botoes(self):
+        if self.botoes_disponiveis:
+            try:
+                return tuple(self.gpio.input(pino) == self.gpio.LOW for pino in PINOS_BOTOES)
+            except (OSError, RuntimeError, ValueError) as erro:
+                self.botoes_disponiveis = False
+                print("[AVISO EXPANSAO BOTOES]:", erro, file=sys.stderr)
+        return None
+
+    def _fechar_oled(self):
+        if self.oled is not None:
+            oled, self.oled = self.oled, None
+            try:
+                oled.close()
+            except (OSError, RuntimeError) as erro:
+                print("[AVISO EXPANSAO OLED]:", erro, file=sys.stderr)
+
+    def close(self):
+        pinos, self.pinos_configurados = self.pinos_configurados, []
+        self.rgb_disponivel = self.botoes_disponiveis = False
+        try:
+            if pinos:
+                try:
+                    for pino in PINOS_RGB:
+                        if pino in pinos:
+                            self.gpio.output(pino, self.gpio.LOW)
+                finally:
+                    self.gpio.cleanup(pinos)
+        except (OSError, RuntimeError, ValueError) as erro:
+            print("[AVISO EXPANSAO GPIO]:", erro, file=sys.stderr)
+        finally:
+            self._fechar_oled()
 
 
 def inicializar_api(robot_ip=None):
@@ -385,18 +629,24 @@ def _ler_senha_segura(prompt="Digite a senha de 4 digitos: "):
         return None
 
 
-def autenticar():
+def autenticar(placa=None):
+    if placa is not None:
+        placa.mostrar("azul", "VERIFICANDO ROSTO")
     sinalizar_led_botao("blue", modo="breath", duracao=0)
     falar("Verificando rosto", aguardar=True)
 
     ok_rosto, nome, bruto = reconhecer_rosto_yanapi()
     if ok_rosto:
+        if placa is not None:
+            placa.mostrar("verde", "ACESSO LIBERADO", nome)
         mover_bracos_cima(runtime_ms=800)
         falar("Acesso liberado para {}".format(nome), aguardar=True)
         sinalizar_led_botao("green", modo="breath", duracao=1.5)
         print("[OK] Rosto reconhecido: {}".format(nome))
         return True
 
+    if placa is not None:
+        placa.mostrar("vermelho", "ACESSO NEGADO", "ROSTO NAO RECONHECIDO")
     print("[NEGADO] Rosto nao detectado ou nao reconhecido ({}).".format(
         _formatar_erro_api(bruto)
     ))
@@ -406,39 +656,92 @@ def autenticar():
     return False
 
 
-def menu(resolucao="640x480"):
+def _ler_cliques(placa, leitores):
+    estados = placa.ler_botoes()
+    if estados is None:
+        return None
+    agora = time.monotonic()
+    if not leitores:
+        leitores.extend(Cliques(estado, agora) for estado in estados)
+        return (0, 0)
+    return tuple(leitor.atualizar(estado, agora) for leitor, estado in zip(leitores, estados))
+
+
+def _ler_opcao(placa):
+    if placa is None or not placa.botoes_disponiveis or not sys.stdin.isatty():
+        return input("Escolha: ").strip()
+
+    from termios import TCIFLUSH, tcflush
+
+    leitores = []
+    if _ler_cliques(placa, leitores) is None:
+        return input("Escolha: ").strip()
+    print("Escolha: ", end="", flush=True)
     while True:
+        pronto, _, _ = select.select([sys.stdin], [], [], POLL_BOTOES_SEG)
+        if pronto:
+            return input().strip()
+        contagens = _ler_cliques(placa, leitores)
+        if contagens is None:
+            return input().strip()
+        for indice, total in enumerate(contagens):
+            comandos = OPCOES_BOTOES[indice]
+            if 0 < total <= len(comandos):
+                # Descarta a linha incompleta do menu antes de qualquer novo prompt.
+                tcflush(sys.stdin.fileno(), TCIFLUSH)
+                opcao = comandos[total - 1]
+                print("{} [KEY{}: {} clique(s)]".format(opcao, indice + 1, total), flush=True)
+                return opcao
+        if any(contagens):
+            print("\nSequencia de cliques sem comando.\nEscolha: ", end="", flush=True)
+
+
+def menu(resolucao="640x480", placa=None):
+    while True:
+        if placa is not None:
+            placa.mostrar("ciano", "YANSHEE", "AGUARDANDO COMANDO")
         print("\n=== YANSHEE - RECONHECIMENTO FACIAL + SENHA ===")
         print("1 - Autenticar (Rosto)")
         print("2 - Gravar / cadastrar rosto")
         print("3 - Cadastrar / alterar senha (4 digitos)")
         print("4 - Ler angulos atuais dos bracos")
         print("0 - Sair")
+        if placa is not None and placa.botoes_disponiveis and sys.stdin.isatty():
+            print("KEY1: 1 clique = opcao 1, 2 cliques = opcao 2")
+            print("KEY2: 1 clique = opcao 3, 2 cliques = opcao 4, 3 cliques = opcao 0")
         try:
-            opc = input("Escolha: ").strip()
+            opc = _ler_opcao(placa)
         except (EOFError, KeyboardInterrupt):
             print("\nSaindo...")
             break
 
         if opc == "1":
-            autenticar()
+            autenticar(placa)
         elif opc == "2":
+            if placa is not None:
+                placa.mostrar("amarelo", "CADASTRAR ROSTO", "NOME NO TERMINAL")
             try:
                 nome = input("Nome para gravar o rosto: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print("\nOperacao cancelada.")
                 continue
             if nome:
+                if placa is not None:
+                    placa.mostrar("amarelo", "CADASTRANDO ROSTO", "OLHE PARA A CAMERA")
                 ok, msg = cadastrar_rosto_yanapi(nome, resolucao)
                 print(msg)
             else:
                 print("Nome invalido.")
         elif opc == "3":
+            if placa is not None:
+                placa.mostrar("amarelo", "CADASTRAR SENHA", "DIGITE NO TERMINAL")
             s = _ler_senha_segura("Nova senha (4 digitos): ")
             if s is not None:
                 ok, msg = salvar_senha(s)
                 print(msg)
         elif opc == "4":
+            if placa is not None:
+                placa.mostrar("amarelo", "LENDO ANGULOS")
             ler_angulos_bracos()
         elif opc == "0":
             break
@@ -446,12 +749,60 @@ def menu(resolucao="640x480"):
             print("Opcao invalida.")
 
 
+def testar_placa(placa):
+    if placa.rgb_disponivel or placa.oled is not None:
+        for cor in ("vermelho", "verde", "azul"):
+            print("Confira o RGB e o OLED. Cor esperada: {}.".format(cor), flush=True)
+            placa.mostrar(cor, "TESTE DA EXPANSAO", cor)
+            time.sleep(0.8)
+
+    leitores = []
+    if _ler_cliques(placa, leitores) is None:
+        print("[DIAGNOSTICO] Botoes indisponiveis.", file=sys.stderr)
+        return 1
+
+    print("Pressione e solte KEY1 e KEY2, um de cada vez. Prazo de 15 segundos.", flush=True)
+    placa.mostrar("ciano", "TESTE DOS BOTOES", "PRESSIONE KEY1 E KEY2")
+    limite = time.monotonic() + 15.0
+    detectados = set()
+    while time.monotonic() < limite and len(detectados) < len(PINOS_BOTOES):
+        contagens = _ler_cliques(placa, leitores)
+        if contagens is None:
+            break
+        for indice, total in enumerate(contagens, 1):
+            if total:
+                detectados.add(indice)
+                print("KEY{}: {} clique(s).".format(indice, total), flush=True)
+        time.sleep(POLL_BOTOES_SEG)
+
+    if len(detectados) == len(PINOS_BOTOES) and placa.rgb_disponivel and placa.oled is not None:
+        print("Ambos os botoes responderam. Confira o resultado visual do RGB e do OLED.")
+        return 0
+    print("[DIAGNOSTICO] Teste incompleto. Verifique os avisos e os botoes.", file=sys.stderr)
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="Reconhecimento facial e senha no Yanshee")
     parser.add_argument("--ip", default="127.0.0.1", help="IP do robo (padrao: 127.0.0.1)")
     parser.add_argument("--resolucao", default="640x480", help="Resolucao da foto (padrao: 640x480)")
-    parser.add_argument("--testar-camera", action="store_true", help="Tira e salva uma foto de teste via stream")
+    parser.add_argument("--placa", action="store_true", help="Ativa a Expansion Board no proprio Yanshee")
+    parser.add_argument("--oled", choices=("ssd1306", "sh1106"), default="ssd1306",
+                        help="Controlador OLED ao usar a placa (padrao: ssd1306)")
+    diagnosticos = parser.add_mutually_exclusive_group()
+    diagnosticos.add_argument("--testar-camera", action="store_true",
+                              help="Tira e salva uma foto de teste via stream")
+    diagnosticos.add_argument("--testar-placa", action="store_true",
+                              help="Testa RGB, OLED e botoes sem chamar a YanAPI")
     args = parser.parse_args()
+
+    if args.testar_placa:
+        with closing(PlacaExpansao(args.oled)) as placa:
+            placa.iniciar()
+            try:
+                return testar_placa(placa)
+            except KeyboardInterrupt:
+                return 130
 
     if YanAPI is None:
         print("[ERRO] Falha ao importar YanAPI: {}".format(ERRO_IMPORTACAO), file=sys.stderr)
@@ -471,6 +822,10 @@ def main():
         except Exception as erro:
             print("[ERRO CAMERA] {}".format(erro), file=sys.stderr)
             return 1
+    elif args.placa:
+        with closing(PlacaExpansao(args.oled)) as placa:
+            placa.iniciar()
+            menu(args.resolucao, placa)
     else:
         menu(args.resolucao)
     return 0
